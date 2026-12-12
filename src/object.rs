@@ -31,6 +31,14 @@ const STALE_TMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 const TMP_SUFFIX: &str = ".part";
 
+/// Buffer size used for streaming LFS reads and writes (reduces syscall / WasmFS
+/// proxy roundtrips on large objects while keeping RAM usage constant).
+#[cfg(target_family = "wasm")]
+pub(crate) const IO_BUF_SIZE: usize = 1024 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const IO_BUF_SIZE: usize = 256 * 1024;
+
 #[derive(thiserror::Error, Debug)]
 pub enum ObjectWriteError {
 	#[error("lfs object {pointer}: expected {expected} bytes, got {actual}")]
@@ -58,8 +66,26 @@ pub(crate) fn is_complete(path: &Path, pointer: &Pointer) -> bool {
 	}
 }
 
-fn tmp_file_name(pointer: &Pointer, id: u64) -> String {
-	format!("{}-{}-{}{}", pointer.hex(), std::process::id(), id, TMP_SUFFIX)
+fn tmp_file_name(prefix: &str, id: u64) -> String {
+	format!("{}-{}-{}{}", prefix, std::process::id(), id, TMP_SUFFIX)
+}
+
+fn create_tmp_file(objects_dir: &Path, prefix: &str) -> std::io::Result<(PathBuf, File)> {
+	static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+	let tmp_dir = tmp_dir(objects_dir);
+	std::fs::create_dir_all(&tmp_dir)?;
+
+	loop {
+		let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+		let tmp_path = tmp_dir.join(tmp_file_name(prefix, id));
+
+		match File::options().create_new(true).write(true).open(&tmp_path) {
+			Ok(file) => return Ok((tmp_path, file)),
+			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+			Err(err) => return Err(err),
+		}
+	}
 }
 
 /// The id of the process that created the temporary file `name`, see [`tmp_file_name`].
@@ -119,27 +145,13 @@ pub(crate) struct ObjectWriter {
 
 impl ObjectWriter {
 	pub fn create(objects_dir: &Path, pointer: &Pointer) -> std::io::Result<Self> {
-		static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-		let tmp_dir = tmp_dir(objects_dir);
-		std::fs::create_dir_all(&tmp_dir)?;
-
-		let (tmp_path, file) = loop {
-			let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-			let tmp_path = tmp_dir.join(tmp_file_name(pointer, id));
-
-			match File::options().create_new(true).write(true).open(&tmp_path) {
-				Ok(file) => break (tmp_path, file),
-				Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-				Err(err) => return Err(err),
-			}
-		};
+		let (tmp_path, file) = create_tmp_file(objects_dir, &pointer.hex())?;
 
 		Ok(Self {
 			pointer: *pointer,
 			object_path: objects_dir.join(pointer.path()),
 			tmp_path,
-			file: Some(BufWriter::new(file)),
+			file: Some(BufWriter::with_capacity(IO_BUF_SIZE, file)),
 			hasher: Sha256::new(),
 			written: 0,
 			committed: false,
@@ -232,6 +244,104 @@ impl Drop for ObjectWriter {
 	}
 }
 
+/// Writes an LFS object whose SHA-256 and size are not known up front (used during
+/// streaming `clean`): bytes go to `<git dir>/lfs/tmp/clean-<pid>-<id>.part` while
+/// hashing incrementally, and [`StagingObjectWriter::commit`] moves the file to
+/// `<git dir>/lfs/objects/<aa>/<bb>/<oid>` (or removes the temp file if a complete
+/// object is already present). Dropping without commit removes the temporary file.
+pub(crate) struct StagingObjectWriter {
+	objects_dir: PathBuf,
+	tmp_path: PathBuf,
+	file: Option<BufWriter<File>>,
+	hasher: Sha256,
+	written: u64,
+	committed: bool,
+}
+
+impl StagingObjectWriter {
+	pub fn create(objects_dir: &Path) -> std::io::Result<Self> {
+		let (tmp_path, file) = create_tmp_file(objects_dir, "clean")?;
+
+		Ok(Self {
+			objects_dir: objects_dir.to_path_buf(),
+			tmp_path,
+			file: Some(BufWriter::with_capacity(IO_BUF_SIZE, file)),
+			hasher: Sha256::new(),
+			written: 0,
+			committed: false,
+		})
+	}
+
+	pub fn commit(mut self) -> Result<Pointer, ObjectWriteError> {
+		let file = self.file.take().expect("StagingObjectWriter::file is only taken by commit");
+		let file = file.into_inner().map_err(|err| err.into_error())?;
+
+		let hash = std::mem::take(&mut self.hasher).finalize();
+		let pointer = Pointer::from_parts(hash.as_slice(), self.written as usize);
+		let object_path = self.objects_dir.join(pointer.path());
+
+		if is_complete(&object_path, &pointer) {
+			drop(file);
+			debug!(path = %object_path.display(), "object already exists, discarding staged temporary file");
+			return Ok(pointer);
+		}
+
+		// best effort: see ObjectWriter::commit
+		if let Err(err) = file.sync_all() {
+			debug!(path = %self.tmp_path.display(), error = %err, "failed to sync lfs temporary file");
+		}
+		drop(file);
+
+		std::fs::create_dir_all(object_path.parent().expect("object path has a parent"))?;
+
+		if let Err(err) = std::fs::rename(&self.tmp_path, &object_path) {
+			if is_complete(&object_path, &pointer) {
+				warn!(path = %object_path.display(), error = %err, "could not replace lfs object, keeping the complete one already there");
+				return Ok(pointer);
+			}
+
+			return Err(err.into());
+		}
+
+		self.committed = true;
+
+		info!(path = %object_path.display(), size = self.written, "lfs object written");
+		Ok(pointer)
+	}
+}
+
+impl Write for StagingObjectWriter {
+	fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+		let file = self.file.as_mut().expect("StagingObjectWriter::file is only taken by commit");
+		let written = file.write(buf)?;
+
+		self.hasher.update(&buf[..written]);
+		self.written += written as u64;
+
+		Ok(written)
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		self.file.as_mut().expect("StagingObjectWriter::file is only taken by commit").flush()
+	}
+}
+
+impl Drop for StagingObjectWriter {
+	fn drop(&mut self) {
+		if self.committed {
+			return;
+		}
+
+		drop(self.file.take());
+
+		match std::fs::remove_file(&self.tmp_path) {
+			Ok(()) => debug!(path = %self.tmp_path.display(), "removed lfs temporary file of an unfinished clean"),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+			Err(err) => warn!(path = %self.tmp_path.display(), error = %err, "failed to remove lfs temporary file"),
+		}
+	}
+}
+
 /// Writes `bytes` as the object of `pointer`, see [`ObjectWriter`].
 pub(crate) fn write_object(objects_dir: &Path, pointer: &Pointer, bytes: &[u8]) -> Result<(), ObjectWriteError> {
 	let mut writer = ObjectWriter::create(objects_dir, pointer)?;
@@ -307,7 +417,8 @@ mod tests {
 	fn tmp_file_pid_reads_the_creator() {
 		let pointer = Pointer::from_blob_bytes(OBJECT).unwrap();
 
-		assert_eq!(tmp_file_pid(&tmp_file_name(&pointer, 7)), Some(std::process::id()));
+		assert_eq!(tmp_file_pid(&tmp_file_name(&pointer.hex(), 7)), Some(std::process::id()));
+		assert_eq!(tmp_file_pid(&tmp_file_name("clean", 7)), Some(std::process::id()));
 		assert_eq!(tmp_file_pid("not-a-pid-0.part"), None);
 		assert_eq!(tmp_file_pid("foreign"), None);
 	}
