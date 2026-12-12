@@ -21,6 +21,12 @@ use crate::Pointer;
 use crate::object::IO_BUF_SIZE;
 use crate::object::StagingObjectWriter;
 
+/// Maximum bytes `clean` buffers in memory before spilling to a temporary file
+/// in `.git/lfs/tmp`. Files at or below this threshold are hashed in memory so
+/// re-cleaning an already-stored object performs zero disk/OPFS writes; larger
+/// files stream straight to disk so RAM stays bounded.
+const CLEAN_SPILL_THRESHOLD: usize = 2 * 1024 * 1024;
+
 #[derive(Default, Clone, Debug)]
 pub struct LfsBuilder {
 	exts: Option<HashSet<String>>,
@@ -76,8 +82,8 @@ enum LfsStream {
 }
 
 enum CleanState {
-	/// Buffering up to `POINTER_ROUGH_LEN.end` bytes to detect empty files and
-	/// files that are already LFS pointers without creating a temp file.
+	/// Buffering up to `CLEAN_SPILL_THRESHOLD` bytes in memory so empty files,
+	/// existing LFS pointers, and already-stored medium files never touch `.git/lfs/tmp`.
 	Buffering(Vec<u8>),
 	/// Streaming bytes directly into `.git/lfs/tmp/*.part` while hashing.
 	Streaming(StagingObjectWriter),
@@ -112,7 +118,7 @@ impl LfsStream {
 				Ok(())
 			}
 			CleanState::Buffering(buf) => {
-				if buf.len() + data.len() <= POINTER_ROUGH_LEN.end {
+				if buf.len() + data.len() <= CLEAN_SPILL_THRESHOLD {
 					buf.extend_from_slice(data);
 					return Ok(());
 				}
@@ -138,7 +144,7 @@ impl LfsStream {
 					return Ok(());
 				}
 
-				if Pointer::is_pointer(&buf) {
+				if buf.len() <= POINTER_ROUGH_LEN.end && Pointer::is_pointer(&buf) {
 					warn!("clean: will not add a pointer file pointing to another pointer");
 					next.write_bytes(&buf)?;
 					return Ok(());
@@ -228,10 +234,12 @@ impl LfsStream {
 		let mut file = File::open(&path)?;
 		let mut chunk = vec![0u8; IO_BUF_SIZE];
 		loop {
-			let n = file.read(&mut chunk)?;
-			if n == 0 {
-				break;
-			}
+			let n = match file.read(&mut chunk) {
+				Ok(0) => break,
+				Ok(n) => n,
+				Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+				Err(err) => return Err(err.into()),
+			};
 			next.write_bytes(&chunk[..n])?;
 		}
 
