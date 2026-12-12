@@ -1,19 +1,25 @@
 use std::collections::HashSet;
-use std::io::BufReader;
+use std::fs::File;
+use std::io::Read;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use git2::Filter;
-use git2::FilterBuf;
+use git2::AttrValue;
+use git2::CustomFilter;
+use git2::FilterCheck;
 use git2::FilterMode;
 use git2::FilterRepository;
-
-use crate::Error;
-
+use git2::FilterSource;
+use git2::FilterStream;
+use git2::FilterWriter;
 use tracing::*;
 
+use crate::Error;
+use crate::POINTER_ROUGH_LEN;
 use crate::Pointer;
+use crate::object::IO_BUF_SIZE;
+use crate::object::StagingObjectWriter;
 
 #[derive(Default, Clone, Debug)]
 pub struct LfsBuilder {
@@ -23,11 +29,11 @@ pub struct LfsBuilder {
 
 pub struct Lfs<'a> {
 	config: &'a LfsBuilder,
-	repo: FilterRepository,
+	repo: FilterRepository<'a>,
 }
 
 impl<'a> Lfs<'a> {
-	pub fn new(repo: FilterRepository, config: &'a LfsBuilder) -> Self {
+	pub fn new(repo: FilterRepository<'a>, config: &'a LfsBuilder) -> Self {
 		Self { config, repo }
 	}
 
@@ -39,74 +45,273 @@ impl<'a> Lfs<'a> {
 		}
 
 		if let Some(max_file_size) = self.config.max_file_size {
-			let size = path.metadata()?.len();
+			let full_path = match self.repo.workdir() {
+				Some(workdir) => workdir.join(path),
+				None => path.to_path_buf(),
+			};
+			let size = full_path.metadata()?.len();
 			return Ok(size <= max_file_size);
 		}
 
 		Ok(false)
 	}
+}
 
-	pub fn clean(self, input: &[u8], out: &mut FilterBuf) -> Result<bool, Error> {
-		if input.len() == 0 {
-			info!("clean: passing through zero-sized object");
-			return Ok(false);
-		}
+struct LfsFilter {
+	attributes: String,
+	config: LfsBuilder,
+}
 
-		if Pointer::is_pointer(input) {
-			warn!("clean: will not add a pointer file pointing to another pointer");
-			return Ok(false);
-		}
+enum LfsStream {
+	Clean {
+		object_dir: PathBuf,
+		path: PathBuf,
+		state: CleanState,
+	},
+	Smudge {
+		object_dir: PathBuf,
+		path: PathBuf,
+		state: SmudgeState,
+	},
+}
 
-		let pointer = Pointer::from_blob_bytes(input)?;
-		self.store_object_if_not_exists(&pointer, input)?;
-		pointer.write_pointer(&mut out.as_allocated_vec())?;
+enum CleanState {
+	/// Buffering up to `POINTER_ROUGH_LEN.end` bytes to detect empty files and
+	/// files that are already LFS pointers without creating a temp file.
+	Buffering(Vec<u8>),
+	/// Streaming bytes directly into `.git/lfs/tmp/*.part` while hashing.
+	Streaming(StagingObjectWriter),
+}
 
-		Ok(true)
+enum SmudgeState {
+	/// Buffering up to `POINTER_ROUGH_LEN.end` bytes to parse an LFS pointer.
+	Buffering(Vec<u8>),
+	/// Input exceeded pointer size; forwarding chunks unmodified downstream.
+	Passthrough,
+}
+
+impl LfsStream {
+	fn map_err(path: &Path, op: &str, err: Error) -> git2::Error {
+		let msg = crate::report_error(&err);
+		error!(path = %path.display(), "error {} lfs: {}", op, msg);
+		git2::Error::from_str(&msg)
 	}
 
-	pub fn smudge(self, input: &[u8], out: &mut FilterBuf) -> Result<bool, Error> {
-		if input.len() == 0 {
-			info!("smudge: passing through zero-sized object");
-			return Ok(false);
-		}
-
-		let Some(pointer) = Pointer::from_str_short(input) else {
-			debug!("not a lfs pointer, passing through");
-			return Ok(false);
-		};
-
-		self.load_object(&pointer, out)
-	}
-
-	fn store_object_if_not_exists(self, pointer: &Pointer, bytes: &[u8]) -> Result<(), Error> {
-		if pointer.is_object_present(&self.object_dir()) {
-			debug!(path = %pointer.path().display(), "object already exists, skipping");
+	fn write_clean(
+		object_dir: &Path,
+		state: &mut CleanState,
+		data: &[u8],
+	) -> Result<(), Error> {
+		if data.is_empty() {
 			return Ok(());
 		}
 
-		pointer.write_blob_bytes(&self.object_dir(), bytes)?;
-		Ok(())
+		match state {
+			CleanState::Streaming(writer) => {
+				writer.write_all(data)?;
+				Ok(())
+			}
+			CleanState::Buffering(buf) => {
+				if buf.len() + data.len() <= POINTER_ROUGH_LEN.end {
+					buf.extend_from_slice(data);
+					return Ok(());
+				}
+
+				let mut writer = StagingObjectWriter::create(object_dir)?;
+				writer.write_all(buf)?;
+				writer.write_all(data)?;
+				*state = CleanState::Streaming(writer);
+				Ok(())
+			}
+		}
 	}
 
-	fn load_object(self, pointer: &Pointer, out: &mut FilterBuf) -> Result<bool, Error> {
-		let object_dir = self.object_dir();
-		let path = self.object_dir().join(pointer.path());
+	fn close_clean(
+		object_dir: &Path,
+		state: CleanState,
+		next: &mut FilterWriter<'_>,
+	) -> Result<(), Error> {
+		match state {
+			CleanState::Buffering(buf) => {
+				if buf.is_empty() {
+					info!("clean: passing through zero-sized object");
+					return Ok(());
+				}
 
-		if !pointer.is_object_present(&object_dir) {
-			debug!(path = %path.strip_prefix(&object_dir).unwrap_or(&path).display(), "object not found or incomplete, skipping");
-			return Ok(false);
+				if Pointer::is_pointer(&buf) {
+					warn!("clean: will not add a pointer file pointing to another pointer");
+					next.write_bytes(&buf)?;
+					return Ok(());
+				}
+
+				let pointer = Pointer::from_blob_bytes(&buf)?;
+				if !pointer.is_object_present(object_dir) {
+					pointer.write_blob_bytes(object_dir, &buf)?;
+				} else {
+					debug!(path = %pointer.path().display(), "object already exists, skipping");
+				}
+				pointer.write_pointer(next)?;
+				Ok(())
+			}
+			CleanState::Streaming(writer) => {
+				let pointer = writer.commit()?;
+				pointer.write_pointer(next)?;
+				Ok(())
+			}
+		}
+	}
+
+	fn write_smudge(
+		state: &mut SmudgeState,
+		data: &[u8],
+		next: &mut FilterWriter<'_>,
+	) -> Result<(), Error> {
+		if data.is_empty() {
+			return Ok(());
 		}
 
-		debug!(path = %path.strip_prefix(&object_dir).unwrap_or(&path).display(), "reading lfs object");
+		match state {
+			SmudgeState::Passthrough => {
+				next.write_bytes(data)?;
+				Ok(())
+			}
+			SmudgeState::Buffering(buf) => {
+				if buf.len() + data.len() <= POINTER_ROUGH_LEN.end {
+					buf.extend_from_slice(data);
+					return Ok(());
+				}
 
-		let file = std::fs::File::open(&path)?;
-		let mut reader = BufReader::new(file);
-		std::io::copy(&mut reader, &mut out.as_allocated_vec())?;
-		Ok(true)
+				debug!("not a lfs pointer (exceeded max pointer length), passing through");
+				next.write_bytes(buf)?;
+				next.write_bytes(data)?;
+				*state = SmudgeState::Passthrough;
+				Ok(())
+			}
+		}
 	}
 
-	fn object_dir(&self) -> PathBuf {
-		self.repo.path().join("lfs/objects")
+	fn close_smudge(
+		object_dir: &Path,
+		state: SmudgeState,
+		next: &mut FilterWriter<'_>,
+	) -> Result<(), Error> {
+		let SmudgeState::Buffering(buf) = state else {
+			return Ok(());
+		};
+
+		if buf.is_empty() {
+			info!("smudge: passing through zero-sized object");
+			return Ok(());
+		}
+
+		let Some(pointer) = Pointer::from_str_short(&buf) else {
+			debug!("not a lfs pointer, passing through");
+			next.write_bytes(&buf)?;
+			return Ok(());
+		};
+
+		let path = object_dir.join(pointer.path());
+		if !pointer.is_object_present(object_dir) {
+			debug!(
+				path = %path.strip_prefix(object_dir).unwrap_or(&path).display(),
+				"object not found or incomplete, skipping"
+			);
+			next.write_bytes(&buf)?;
+			return Ok(());
+		}
+
+		debug!(
+			path = %path.strip_prefix(object_dir).unwrap_or(&path).display(),
+			"reading lfs object"
+		);
+
+		let mut file = File::open(&path)?;
+		let mut chunk = vec![0u8; IO_BUF_SIZE];
+		loop {
+			let n = file.read(&mut chunk)?;
+			if n == 0 {
+				break;
+			}
+			next.write_bytes(&chunk[..n])?;
+		}
+
+		Ok(())
+	}
+}
+
+impl FilterStream for LfsStream {
+	fn write(&mut self, data: &[u8], next: &mut FilterWriter<'_>) -> Result<(), git2::Error> {
+		match self {
+			LfsStream::Clean { object_dir, path, state } => {
+				Self::write_clean(object_dir, state, data).map_err(|e| Self::map_err(path, "cleaning", e))
+			}
+			LfsStream::Smudge { path, state, .. } => {
+				Self::write_smudge(state, data, next).map_err(|e| Self::map_err(path, "smudging", e))
+			}
+		}
+	}
+
+	fn close(self, next: &mut FilterWriter<'_>) -> Result<(), git2::Error> {
+		match self {
+			LfsStream::Clean { object_dir, path, state } => {
+				Self::close_clean(&object_dir, state, next).map_err(|e| Self::map_err(&path, "cleaning", e))
+			}
+			LfsStream::Smudge { object_dir, path, state } => {
+				Self::close_smudge(&object_dir, state, next).map_err(|e| Self::map_err(&path, "smudging", e))
+			}
+		}
+	}
+}
+
+impl CustomFilter for LfsFilter {
+	type Payload = ();
+	type Stream = LfsStream;
+
+	fn attributes(&self) -> &str {
+		&self.attributes
+	}
+
+	fn check(&self, src: &FilterSource<'_>, attrs: &[AttrValue<'_>]) -> Result<FilterCheck<()>, git2::Error> {
+		if attrs
+			.iter()
+			.any(|attr| !matches!(attr, AttrValue::Unspecified | AttrValue::False))
+		{
+			return Ok(FilterCheck::Apply(()));
+		}
+
+		let lfs = Lfs::new(src.repo(), &self.config);
+
+		let Some(path) = src.path() else {
+			warn!("filter didn't provide a path, skipping");
+			return Ok(FilterCheck::Passthrough);
+		};
+
+		match lfs.check(path) {
+			Ok(true) => Ok(FilterCheck::Apply(())),
+			Ok(false) => Ok(FilterCheck::Passthrough),
+			Err(e) => {
+				error!(path = %path.display(), "error checking lfs: {}", crate::report_error(&e));
+				Err(git2::Error::from_str(&crate::report_error(&e)))
+			}
+		}
+	}
+
+	fn stream(&self, _payload: &mut (), src: &FilterSource<'_>) -> Result<LfsStream, git2::Error> {
+		let object_dir = src.repo().path().join("lfs/objects");
+		let path = src.path().map(Path::to_path_buf).unwrap_or_default();
+
+		Ok(match src.mode() {
+			FilterMode::Clean => LfsStream::Clean {
+				object_dir,
+				path,
+				state: CleanState::Buffering(Vec::new()),
+			},
+			FilterMode::Smudge => LfsStream::Smudge {
+				object_dir,
+				path,
+				state: SmudgeState::Buffering(Vec::new()),
+			},
+		})
 	}
 }
 
@@ -122,58 +327,15 @@ impl LfsBuilder {
 	}
 
 	pub fn install(self, attributes: &str) -> Result<(), Error> {
-		let mut filter = Filter::<()>::new()?;
+		let filter = LfsFilter {
+			attributes: attributes.to_owned(),
+			config: self,
+		};
 
-		let config = Arc::new(self);
-
-		let on_check_config = Arc::clone(&config);
-		let on_apply_config = Arc::clone(&config);
-
-		filter
-			.on_init(|_| Ok(()))
-			.attributes(attributes)?
-			.on_check(move |_, _, src, attrs_set| {
-				if attrs_set {
-					return Ok(true);
-				}
-
-				let lfs = Lfs::new(src.repo(), &on_check_config);
-
-				let Some(path) = src.path() else {
-					warn!("filter didn't provide a path, skipping");
-					return Ok(false);
-				};
-
-				match lfs.check(path) {
-					Ok(check) => Ok(check),
-					Err(e) => {
-						error!(path = %path.display(), "error checking lfs: {}", crate::report_error(&e));
-						Err(git2::Error::from_str(&crate::report_error(&e)))
-					}
-				}
-			})
-			.on_apply(move |_, _, mut to, from, src| {
-				let lfs = Lfs::new(src.repo(), &on_apply_config);
-
-				match src.mode() {
-					FilterMode::Clean => match lfs.clean(from.as_bytes(), &mut to) {
-						Ok(applied) => Ok(applied),
-						Err(e) => {
-							error!(path = %src.path().unwrap().display(), "error cleaning lfs: {}", crate::report_error(&e));
-							Err(git2::Error::from_str(&crate::report_error(&e)))
-						}
-					},
-					FilterMode::Smudge => match lfs.smudge(from.as_bytes(), &mut to) {
-						Ok(applied) => Ok(applied),
-						Err(e) => {
-							error!(path = %src.path().unwrap().display(), "error smudging lfs: {}", crate::report_error(&e));
-							Err(git2::Error::from_str(&crate::report_error(&e)))
-						}
-					},
-				}
-			});
-
-		filter.register("lfs", 1)?;
+		// SAFETY: installed once during application initialization before concurrent git usage.
+		unsafe {
+			git2::filter::register("lfs", filter, 1)?;
+		}
 		Ok(())
 	}
 }

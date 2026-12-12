@@ -330,3 +330,100 @@ fn lfs_checkout_checkout_pointer_and_object(_sandbox: TempDir, #[with(&_sandbox)
 
 	Ok(())
 }
+
+#[rstest]
+fn lfs_streaming_large_file_clean_and_repeated_smudge(
+	_sandbox: TempDir,
+	#[with(&_sandbox)] repo: git2::Repository,
+) -> Result<(), anyhow::Error> {
+	let workdir = repo.workdir().unwrap();
+	let bin_path = Path::new("large.bin");
+
+	// 4 MiB: exceeds POINTER_ROUGH_LEN, GIT_BUFSIZE_FILTERIO (64 KiB), and IO_BUF_SIZE (256 KiB).
+	let size = 4 * 1024 * 1024 + 137;
+	let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+	let expected_pointer = Pointer::from_blob_bytes(&payload)?;
+
+	std::fs::write(workdir.join(bin_path), &payload)?;
+
+	let mut index = repo.index()?;
+	index.add_all(["*"], IndexAddOption::default(), None)?;
+	index.write()?;
+	let tree_id = index.write_tree()?;
+	let tree = repo.find_tree(tree_id)?;
+
+	let blob = repo.find_blob(tree.get_path(bin_path)?.id())?;
+	assert_eq!(blob.content(), expected_pointer.as_bytes()?.as_slice());
+
+	let object_path = repo.path().join("lfs/objects").join(expected_pointer.path());
+	assert_eq!(std::fs::read(&object_path)?, payload);
+
+	let tmp_dir = repo.path().join("lfs/tmp");
+	assert_eq!(std::fs::read_dir(&tmp_dir)?.count(), 0, "no leftover .part files after clean");
+
+	let sig = git2::Signature::now("Tester", "tester@example.com")?;
+	repo.commit(Some("HEAD"), &sig, &sig, "add large.bin", &tree, &[])?;
+
+	// Re-cleaning the same large file when the object already exists must leave tmp empty.
+	index.add_path(bin_path)?;
+	index.write()?;
+	assert_eq!(std::fs::read_dir(&tmp_dir)?.count(), 0, "no leftover .part files after re-clean");
+
+	// Repeated smudge must stream cleanly every time without leaking or corrupting bytes.
+	for _ in 0..8 {
+		std::fs::remove_file(workdir.join(bin_path))?;
+		let mut checkout = CheckoutBuilder::new();
+		checkout.force().path(bin_path);
+		repo.checkout_head(Some(&mut checkout))?;
+		assert_eq!(std::fs::read(workdir.join(bin_path))?, payload);
+	}
+
+	Ok(())
+}
+
+#[rstest]
+fn lfs_clean_and_smudge_edge_cases(
+	_sandbox: TempDir,
+	#[with(&_sandbox)] repo: git2::Repository,
+) -> Result<(), anyhow::Error> {
+	let workdir = repo.workdir().unwrap();
+
+	// 1. Empty file passes through clean and smudge untouched.
+	let empty_path = Path::new("empty.bin");
+	std::fs::write(workdir.join(empty_path), b"")?;
+
+	// 2. Existing pointer file is not double-wrapped by clean.
+	let pointer_path = Path::new("already-pointer.bin");
+	let pointer_bytes = Pointer::from_blob_bytes(b"remote-only payload")?.as_bytes()?;
+	std::fs::write(workdir.join(pointer_path), &pointer_bytes)?;
+
+	let mut index = repo.index()?;
+	index.add_all(["*"], IndexAddOption::default(), None)?;
+	index.write()?;
+	let tree_id = index.write_tree()?;
+	let tree = repo.find_tree(tree_id)?;
+
+	assert_eq!(repo.find_blob(tree.get_path(empty_path)?.id())?.content(), b"");
+	assert_eq!(repo.find_blob(tree.get_path(pointer_path)?.id())?.content(), pointer_bytes.as_slice());
+
+	// 3. Large non-pointer blob stored directly in ODB (legacy non-LFS file) passes through smudge.
+	let legacy_path = Path::new("legacy-large.bin");
+	let legacy_payload = vec![0xAB; 512 * 1024 + 19];
+	let legacy_oid = repo.blob(&legacy_payload)?;
+	let mut tb = repo.treebuilder(Some(&tree))?;
+	tb.insert(legacy_path, legacy_oid, 0o100644)?;
+	let tree_with_legacy = repo.find_tree(tb.write()?)?;
+
+	let sig = git2::Signature::now("Tester", "tester@example.com")?;
+	repo.commit(Some("HEAD"), &sig, &sig, "edge cases", &tree_with_legacy, &[])?;
+
+	let mut checkout = CheckoutBuilder::new();
+	checkout.force();
+	repo.checkout_head(Some(&mut checkout))?;
+
+	assert_eq!(std::fs::read(workdir.join(empty_path))?, b"");
+	assert_eq!(std::fs::read(workdir.join(pointer_path))?, pointer_bytes);
+	assert_eq!(std::fs::read(workdir.join(legacy_path))?, legacy_payload);
+
+	Ok(())
+}
