@@ -185,7 +185,9 @@ impl ObjectWriter {
 		}
 
 		// best effort: the rename is what keeps a partial object away from the object's path, the sync
-		// only makes it survive a power loss, and not every file system the crate runs on supports it
+		// only makes it survive a power loss, and not every file system the crate runs on supports it.
+		// On wasm/WasmFS, closing SyncAccessHandle already flushes, so sync_all is a redundant proxy roundtrip.
+		#[cfg(not(target_family = "wasm"))]
 		if let Err(err) = file.sync_all() {
 			debug!(path = %self.tmp_path.display(), error = %err, "failed to sync lfs temporary file");
 		}
@@ -287,6 +289,7 @@ impl StagingObjectWriter {
 		}
 
 		// best effort: see ObjectWriter::commit
+		#[cfg(not(target_family = "wasm"))]
 		if let Err(err) = file.sync_all() {
 			debug!(path = %self.tmp_path.display(), error = %err, "failed to sync lfs temporary file");
 		}
@@ -421,5 +424,73 @@ mod tests {
 		assert_eq!(tmp_file_pid(&tmp_file_name("clean", 7)), Some(std::process::id()));
 		assert_eq!(tmp_file_pid("not-a-pid-0.part"), None);
 		assert_eq!(tmp_file_pid("foreign"), None);
+	}
+
+	#[test]
+	fn staging_commit_writes_object_and_returns_pointer() {
+		let dir = tempfile::tempdir().unwrap();
+		let objects_dir = dir.path().join("lfs/objects");
+		let expected = Pointer::from_blob_bytes(OBJECT).unwrap();
+
+		let mut writer = StagingObjectWriter::create(&objects_dir).unwrap();
+		writer.write_all(&OBJECT[..7]).unwrap();
+		writer.write_all(&OBJECT[7..]).unwrap();
+		let pointer = writer.commit().unwrap();
+
+		assert_eq!(pointer, expected);
+		assert_eq!(std::fs::read(objects_dir.join(pointer.path())).unwrap(), OBJECT);
+		assert_eq!(std::fs::read_dir(tmp_dir(&objects_dir)).unwrap().count(), 0);
+	}
+
+	#[test]
+	fn staging_commit_existing_complete_object_removes_part() {
+		let dir = tempfile::tempdir().unwrap();
+		let objects_dir = dir.path().join("lfs/objects");
+		let expected = Pointer::from_blob_bytes(OBJECT).unwrap();
+
+		write(&objects_dir, OBJECT).unwrap();
+
+		let mut writer = StagingObjectWriter::create(&objects_dir).unwrap();
+		writer.write_all(OBJECT).unwrap();
+		let pointer = writer.commit().unwrap();
+
+		assert_eq!(pointer, expected);
+		assert_eq!(std::fs::read(objects_dir.join(pointer.path())).unwrap(), OBJECT);
+		assert_eq!(std::fs::read_dir(tmp_dir(&objects_dir)).unwrap().count(), 0);
+	}
+
+	#[test]
+	fn staging_commit_replaces_partial_object() {
+		let dir = tempfile::tempdir().unwrap();
+		let objects_dir = dir.path().join("lfs/objects");
+		let expected = Pointer::from_blob_bytes(OBJECT).unwrap();
+		let path = objects_dir.join(expected.path());
+
+		std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+		std::fs::write(&path, &OBJECT[..5]).unwrap();
+		assert!(!is_complete(&path, &expected));
+
+		let mut writer = StagingObjectWriter::create(&objects_dir).unwrap();
+		writer.write_all(OBJECT).unwrap();
+		let pointer = writer.commit().unwrap();
+
+		assert_eq!(pointer, expected);
+		assert_eq!(std::fs::read(&path).unwrap(), OBJECT);
+		assert!(is_complete(&path, &pointer));
+		assert_eq!(std::fs::read_dir(tmp_dir(&objects_dir)).unwrap().count(), 0);
+	}
+
+	#[test]
+	fn staging_drop_without_commit_removes_part() {
+		let dir = tempfile::tempdir().unwrap();
+		let objects_dir = dir.path().join("lfs/objects");
+
+		{
+			let mut writer = StagingObjectWriter::create(&objects_dir).unwrap();
+			writer.write_all(OBJECT).unwrap();
+			assert_eq!(std::fs::read_dir(tmp_dir(&objects_dir)).unwrap().count(), 1);
+		}
+
+		assert_nothing_written(&objects_dir);
 	}
 }
