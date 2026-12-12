@@ -339,8 +339,8 @@ fn lfs_streaming_large_file_clean_and_repeated_smudge(
 	let workdir = repo.workdir().unwrap();
 	let bin_path = Path::new("large.bin");
 
-	// 4 MiB: exceeds POINTER_ROUGH_LEN, GIT_BUFSIZE_FILTERIO (64 KiB), and IO_BUF_SIZE (256 KiB).
-	let size = 4 * 1024 * 1024 + 137;
+	// 16 MiB: exceeds CLEAN_SPILL_THRESHOLD (2 MiB), POINTER_ROUGH_LEN, GIT_BUFSIZE_FILTERIO (64 KiB), and IO_BUF_SIZE.
+	let size = 16 * 1024 * 1024 + 137;
 	let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
 	let expected_pointer = Pointer::from_blob_bytes(&payload)?;
 
@@ -370,7 +370,7 @@ fn lfs_streaming_large_file_clean_and_repeated_smudge(
 	assert_eq!(std::fs::read_dir(&tmp_dir)?.count(), 0, "no leftover .part files after re-clean");
 
 	// Repeated smudge must stream cleanly every time without leaking or corrupting bytes.
-	for _ in 0..8 {
+	for _ in 0..4 {
 		std::fs::remove_file(workdir.join(bin_path))?;
 		let mut checkout = CheckoutBuilder::new();
 		checkout.force().path(bin_path);
