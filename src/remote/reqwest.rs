@@ -1,3 +1,7 @@
+use std::io::ErrorKind;
+use std::io::Read as _;
+use std::path::Path;
+
 use crate::Pointer;
 use crate::remote::DownloadProgress;
 use crate::remote::LfsRemote;
@@ -76,16 +80,34 @@ impl ReqwestExt for Result<reqwest::Response, reqwest::Error> {
 	}
 }
 
-/// `blob` in chunks, each reported to `progress` as hyper takes it to send.
-fn upload_body(blob: &[u8], progress: UploadProgress) -> reqwest::Body {
-	let blob = Bytes::copy_from_slice(blob);
-	let chunks = (0..blob.len()).step_by(UPLOAD_CHUNK).map(move |start| {
-		let end = (start + UPLOAD_CHUNK).min(blob.len());
-		progress.sent(end);
-		Ok::<_, std::io::Error>(blob.slice(start..end))
+/// Streams `path` in `UPLOAD_CHUNK` slices, reporting each chunk to `progress` as hyper polls it.
+fn upload_file_body(path: &Path, progress: UploadProgress) -> Result<reqwest::Body, std::io::Error> {
+	let file = std::fs::File::open(path)?;
+	let stream = futures::stream::unfold((Some(file), 0usize, progress), |(file, mut sent, progress)| async move {
+		let mut file = file?;
+		let mut buf = vec![0u8; UPLOAD_CHUNK];
+		let mut filled = 0;
+
+		while filled < UPLOAD_CHUNK {
+			match file.read(&mut buf[filled..]) {
+				Ok(0) => break,
+				Ok(n) => filled += n,
+				Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+				Err(e) => return Some((Err(e), (None, sent, progress))),
+			}
+		}
+
+		if filled == 0 {
+			return None;
+		}
+
+		sent += filled;
+		progress.sent(sent);
+		buf.truncate(filled);
+		Some((Ok::<_, std::io::Error>(Bytes::from(buf)), (Some(file), sent, progress)))
 	});
 
-	reqwest::Body::wrap_stream(futures::stream::iter(chunks))
+	Ok(reqwest::Body::wrap_stream(stream))
 }
 
 /// reqwest can't replay a streamed body, so it leaves a 307/308 of an upload to us.
@@ -167,8 +189,9 @@ impl LfsRemote for ReqwestLfsClient {
 		Ok(Pointer::from_parts(hash.as_slice(), total))
 	}
 
-	async fn upload(&self, action: &ObjectAction, blob: &[u8], progress: UploadProgress) -> Result<(), RemoteError> {
-		let put = |url: Url, with_auth: bool, progress| {
+	async fn upload_file(&self, action: &ObjectAction, path: &Path, size: u64, progress: UploadProgress) -> Result<(), RemoteError> {
+		let put = |url: Url, with_auth: bool, progress| -> Result<_, RemoteError> {
+			let body = upload_file_body(path, progress)?;
 			let mut req = self.client.put(url);
 
 			for (key, value) in action
@@ -182,17 +205,19 @@ impl LfsRemote for ReqwestLfsClient {
 			req = req.header("User-Agent", USER_AGENT);
 			// a streamed body has no length of its own, and hyper sends a body without one chunked, which not every
 			// lfs server accepts; a `Transfer-Encoding` the server asked for in the action's headers still wins
-			req = req.header(CONTENT_LENGTH, blob.len());
-			req.body(upload_body(blob, progress)).send()
+			req = req.header(CONTENT_LENGTH, size);
+			Ok(req.body(body).send())
 		};
 
 		let href = Url::parse(&action.href)?;
-		let mut res = put(href.clone(), true, progress.clone()).await;
+		let mut res = put(href.clone(), true, progress.clone())?.await;
 
 		if let Some(to) = res.as_ref().ok().and_then(|res| redirect_to(&href, res)) {
-			// like reqwest's own redirects, credentials don't go to another host
-			let same_host = to.host_str() == href.host_str() && to.port_or_known_default() == href.port_or_known_default();
-			res = put(to, same_host, progress.resend()).await;
+			// like reqwest's own redirects, credentials don't go to another origin
+			let same_host = to.scheme() == href.scheme()
+				&& to.host_str() == href.host_str()
+				&& to.port_or_known_default() == href.port_or_known_default();
+			res = put(to, same_host, progress.resend())?.await;
 		}
 
 		res.or_err(RemoteError::Upload).await?;

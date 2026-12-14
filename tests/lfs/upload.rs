@@ -6,6 +6,7 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -152,12 +153,14 @@ impl LfsRemote for MockRemote {
 		unreachable!("the tests only upload")
 	}
 
-	async fn upload(&self, _action: &ObjectAction, blob: &[u8], progress: UploadProgress) -> Result<(), RemoteError> {
+	async fn upload_file(&self, _action: &ObjectAction, path: &Path, size: u64, progress: UploadProgress) -> Result<(), RemoteError> {
 		self.uploads.fetch_add(1, Ordering::SeqCst);
+		assert_eq!(std::fs::metadata(path)?.len(), size);
+		let size = size as usize;
 
 		match self.next() {
 			Take::Object => {
-				for end in chunk_ends(blob.len(), CHUNK) {
+				for end in chunk_ends(size, CHUNK) {
 					progress.sent_and_yield(end).await;
 					self.seen_after_report.lock().unwrap().push(self.last_bytes_handled());
 				}
@@ -173,7 +176,6 @@ impl LfsRemote for MockRemote {
 				self.kept.lock().unwrap().push(progress.clone());
 
 				let (done, sent) = futures::channel::oneshot::channel();
-				let size = blob.len();
 				std::thread::spawn(move || {
 					for end in chunk_ends(size, CHUNK) {
 						progress.sent(end);
@@ -204,8 +206,8 @@ impl LfsRemote for &MockRemote {
 		(*self).download(action, to, progress).await
 	}
 
-	async fn upload(&self, action: &ObjectAction, blob: &[u8], progress: UploadProgress) -> Result<(), RemoteError> {
-		(*self).upload(action, blob, progress).await
+	async fn upload_file(&self, action: &ObjectAction, path: &Path, size: u64, progress: UploadProgress) -> Result<(), RemoteError> {
+		(*self).upload_file(action, path, size, progress).await
 	}
 
 	async fn verify(&self, action: &ObjectAction, pointer: &Pointer) -> Result<(), RemoteError> {
@@ -555,6 +557,210 @@ async fn reqwest_upload_streams_body_with_content_length(
 		"every chunk of the body is reported, and a redirected send counts from 0 again"
 	);
 	assert_last_is_final(&events, 1, size);
+
+	Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn upload_returns_error_after_three_failed_attempts(_sandbox: TempDir, #[with(&_sandbox)] repo: git2::Repository) -> anyhow::Result<()> {
+	let size = CHUNK * 6;
+	let pointer = store(&repo, &content(size, 11));
+	let remote = MockRemote::new(
+		vec![MockObject {
+			pointer,
+			ask: Ask::UploadAndVerify,
+		}],
+		&[Take::BreakAfter(CHUNK * 2)],
+	);
+	let events = remote.events.clone();
+
+	let res = push(&repo, &remote, &remote.pointers(), events, 1).await;
+
+	assert!(matches!(res, Err(RemoteError::Upload(_))), "expected upload error, got {res:?}");
+	assert_eq!(remote.uploads.load(Ordering::SeqCst), 3);
+	assert_eq!(remote.verifies.load(Ordering::SeqCst), 0, "verify must not run when upload fails");
+
+	Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn reqwest_upload_propagates_error_after_three_500_responses(
+	_sandbox: TempDir,
+	#[with(&_sandbox)] repo: git2::Repository,
+) -> anyhow::Result<()> {
+	const BODY_CHUNK: usize = 64 * 1024;
+
+	let size = BODY_CHUNK * 2 + 13;
+	let object = content(size, 19);
+	let pointer = store(&repo, &object);
+
+	let listener = TcpListener::bind("127.0.0.1:0")?;
+	let base = format!("http://{}", listener.local_addr()?);
+	let batch = serde_json::json!({
+		"objects": [{
+			"oid": pointer.hex(),
+			"size": size,
+			"actions": {
+				"upload": {
+					"href": format!("{base}/upload/{}", pointer.hex())
+				}
+			}
+		}]
+	});
+
+	let responses = vec![
+		response("200 OK", &format!("Content-Type: {MEDIA_TYPE}\r\n"), &batch.to_string()),
+		response("500 Internal Server Error", "", "server error 1"),
+		response("500 Internal Server Error", "", "server error 2"),
+		response("500 Internal Server Error", "", "server error 3"),
+	];
+	let requests = serve(listener, responses);
+
+	let client = ReqwestLfsClient::new(Url::parse(&format!("{base}/repo.git/info/lfs"))?, None);
+	let events = Arc::new(Mutex::new(vec![]));
+	let res = push(&repo, client, &[pointer], events, 1).await;
+
+	assert!(
+		matches!(&res, Err(RemoteError::Upload(msg)) if msg.contains("500")),
+		"expected 500 upload error, got {res:?}"
+	);
+
+	let batch_req = requests.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(batch_req.head[0], "POST /repo.git/info/lfs/objects/batch HTTP/1.1");
+
+	for attempt in 0..3 {
+		let upload = requests.recv_timeout(PUSH_TIMEOUT)?;
+		assert_eq!(upload.head[0], format!("PUT /upload/{} HTTP/1.1", pointer.hex()));
+		assert_eq!(upload.header("content-length"), Some(size.to_string().as_str()));
+		assert!(upload.body == object, "attempt {attempt} must re-open and stream the complete file");
+	}
+
+	Ok(())
+}
+
+#[rstest]
+#[case::temporary("307 Temporary Redirect")]
+#[case::permanent("308 Permanent Redirect")]
+#[tokio::test]
+async fn reqwest_upload_cross_host_redirect_strips_authorization_and_reopens_file(
+	#[case] status: &str,
+	_sandbox: TempDir,
+	#[with(&_sandbox)] repo: git2::Repository,
+) -> anyhow::Result<()> {
+	const BODY_CHUNK: usize = 64 * 1024;
+
+	let size = BODY_CHUNK * 2 + 29;
+	let object = content(size, 23);
+	let pointer = store(&repo, &object);
+
+	let listener1 = TcpListener::bind("127.0.0.1:0")?;
+	let listener2 = TcpListener::bind("127.0.0.1:0")?;
+	let base1 = format!("http://{}", listener1.local_addr()?);
+	let base2 = format!("http://{}", listener2.local_addr()?);
+
+	let batch = serde_json::json!({
+		"objects": [{
+			"oid": pointer.hex(),
+			"size": size,
+			"actions": {
+				"upload": {
+					"href": format!("{base1}/upload/{}", pointer.hex()),
+					"header": { "X-Test": "yes", "aUtHoRiZaTiOn": "Basic dGVzdA==" }
+				}
+			}
+		}]
+	});
+
+	let location = format!("Location: {base2}/moved/{}\r\n", pointer.hex());
+	let requests1 = serve(
+		listener1,
+		vec![
+			response("200 OK", &format!("Content-Type: {MEDIA_TYPE}\r\n"), &batch.to_string()),
+			response(status, &location, ""),
+		],
+	);
+	let requests2 = serve(listener2, vec![response("200 OK", "", "")]);
+
+	let client = ReqwestLfsClient::new(Url::parse(&format!("{base1}/repo.git/info/lfs"))?, None);
+	let events = Arc::new(Mutex::new(vec![]));
+	push(&repo, client, &[pointer], events.clone(), 1).await?;
+
+	let batch_req = requests1.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(batch_req.head[0], "POST /repo.git/info/lfs/objects/batch HTTP/1.1");
+
+	let first = requests1.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(first.head[0], format!("PUT /upload/{} HTTP/1.1", pointer.hex()));
+	assert_eq!(first.header("authorization"), Some("Basic dGVzdA=="));
+	assert_eq!(first.header("x-test"), Some("yes"));
+	assert_eq!(first.header("content-length"), Some(size.to_string().as_str()));
+	assert!(first.body == object);
+
+	let second = requests2.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(second.head[0], format!("PUT /moved/{} HTTP/1.1", pointer.hex()));
+	assert_eq!(
+		second.header("authorization"),
+		None,
+		"Authorization must be stripped across origin/port redirects"
+	);
+	assert_eq!(second.header("x-test"), Some("yes"));
+	assert_eq!(second.header("content-length"), Some(size.to_string().as_str()));
+	assert_eq!(second.header("transfer-encoding"), None);
+	assert!(second.body == object, "redirected request must re-open and stream the complete file");
+
+	let events = events.lock().unwrap();
+	assert_eq!(
+		in_flight(&events),
+		chunk_ends(size, BODY_CHUNK).repeat(2),
+		"redirected resend reports progress from 0 again"
+	);
+	assert_last_is_final(&events, 1, size);
+
+	Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn reqwest_upload_streams_empty_file(_sandbox: TempDir, #[with(&_sandbox)] repo: git2::Repository) -> anyhow::Result<()> {
+	let object: Vec<u8> = vec![];
+	let pointer = store(&repo, &object);
+
+	let listener = TcpListener::bind("127.0.0.1:0")?;
+	let base = format!("http://{}", listener.local_addr()?);
+	let batch = serde_json::json!({
+		"objects": [{
+			"oid": pointer.hex(),
+			"size": 0,
+			"actions": {
+				"upload": {
+					"href": format!("{base}/upload/{}", pointer.hex())
+				}
+			}
+		}]
+	});
+
+	let responses = vec![
+		response("200 OK", &format!("Content-Type: {MEDIA_TYPE}\r\n"), &batch.to_string()),
+		response("200 OK", "", ""),
+	];
+	let requests = serve(listener, responses);
+
+	let client = ReqwestLfsClient::new(Url::parse(&format!("{base}/repo.git/info/lfs"))?, None);
+	let events = Arc::new(Mutex::new(vec![]));
+	push(&repo, client, &[pointer], events.clone(), 1).await?;
+
+	let batch_req = requests.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(batch_req.head[0], "POST /repo.git/info/lfs/objects/batch HTTP/1.1");
+
+	let upload = requests.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(upload.head[0], format!("PUT /upload/{} HTTP/1.1", pointer.hex()));
+	assert_eq!(upload.header("content-length"), Some("0"));
+	assert_eq!(upload.header("transfer-encoding"), None);
+	assert!(upload.body.is_empty());
+
+	let events = events.lock().unwrap();
+	assert_last_is_final(&events, 1, 0);
 
 	Ok(())
 }
