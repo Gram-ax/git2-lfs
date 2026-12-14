@@ -123,7 +123,7 @@ impl LfsRemote for MockRemote {
 		}
 	}
 
-	async fn upload(&self, _action: &ObjectAction, _blob: &[u8], _progress: UploadProgress) -> Result<(), RemoteError> {
+	async fn upload_file(&self, _action: &ObjectAction, _path: &Path, _size: u64, _progress: UploadProgress) -> Result<(), RemoteError> {
 		unreachable!("the tests only download")
 	}
 
@@ -168,8 +168,8 @@ impl LfsRemote for &MockRemote {
 		(*self).download(action, to, progress).await
 	}
 
-	async fn upload(&self, action: &ObjectAction, blob: &[u8], progress: UploadProgress) -> Result<(), RemoteError> {
-		(*self).upload(action, blob, progress).await
+	async fn upload_file(&self, action: &ObjectAction, path: &Path, size: u64, progress: UploadProgress) -> Result<(), RemoteError> {
+		(*self).upload_file(action, path, size, progress).await
 	}
 
 	async fn verify(&self, action: &ObjectAction, pointer: &Pointer) -> Result<(), RemoteError> {

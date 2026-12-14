@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -31,6 +32,7 @@ pub mod reqwest;
 pub const MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 
 const DOWNLOAD_ATTEMPTS: usize = 3;
+const UPLOAD_ATTEMPTS: usize = 3;
 
 #[derive(thiserror::Error, Debug)]
 pub enum RemoteError {
@@ -137,8 +139,8 @@ impl Progress {
 pub trait LfsRemote: Send + Sync {
 	async fn batch(&self, req: BatchRequest) -> Result<BatchResponse, RemoteError>;
 	async fn download(&self, action: &ObjectAction, to: &mut Write, progress: &DownloadProgress<'_>) -> Result<Pointer, RemoteError>;
-	/// Sends `blob` and reports through `progress` how much of it is sent; see [`UploadProgress`].
-	async fn upload(&self, action: &ObjectAction, blob: &[u8], progress: UploadProgress) -> Result<(), RemoteError>;
+	/// Streams the file at `path` (`size` bytes) and reports through `progress` how much of it is sent; see [`UploadProgress`].
+	async fn upload_file(&self, action: &ObjectAction, path: &Path, size: u64, progress: UploadProgress) -> Result<(), RemoteError>;
 	async fn verify(&self, action: &ObjectAction, pointer: &Pointer) -> Result<(), RemoteError>;
 }
 
@@ -372,24 +374,33 @@ impl<'a, C: LfsRemote + Send + Sync> LfsClient<'a, C> {
 
 			if let (Some(index), Some(upload_action)) = (index, actions.upload.as_ref()) {
 				let object_path = object_dir.join(&rel_object_path);
-				let content = std::fs::read(object_path)?;
+				let size = std::fs::metadata(&object_path)?.len();
 
-				let mut attempt = 0;
+				let mut last_err = None;
 
-				while attempt < 3 {
-					debug!(url = %upload_action.href, size = %content.len(), attempt = %attempt, "upload ({}/{})", n, total);
+				for attempt in 0..UPLOAD_ATTEMPTS {
+					debug!(url = %upload_action.href, size = %size, attempt = %attempt, "upload ({}/{})", n, total);
 					let progress = UploadProgress::new(index, attempt, tx.clone());
-					match self.client.upload(upload_action, &content, progress).await {
+					match self.client.upload_file(upload_action, &object_path, size, progress).await {
 						Ok(()) => {
 							_ = tx.unbounded_send(UploadMessage::Uploaded { object: index });
+							last_err = None;
 							break;
 						}
+						Err(e) if attempt + 1 < UPLOAD_ATTEMPTS => {
+							error!(error = %e, "upload ({}/{}): failed, retrying", n, total);
+							last_err = Some(e);
+							std::thread::sleep(retry_delay);
+						}
 						Err(e) => {
-							error!( error = %e, "upload ({}/{}): failed, retrying", n, total);
-							attempt += 1;
+							error!(error = %e, "upload ({}/{}): failed {} times, giving up", n, total, attempt + 1);
+							last_err = Some(e);
 						}
 					}
-					std::thread::sleep(retry_delay);
+				}
+
+				if let Some(err) = last_err {
+					return Err(err);
 				}
 			}
 

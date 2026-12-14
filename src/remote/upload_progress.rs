@@ -8,7 +8,7 @@ use futures::channel::mpsc::UnboundedSender;
 use super::Progress;
 use super::ProgressEvent;
 
-/// Where [`LfsRemote::upload`](super::LfsRemote::upload) reports how many bytes of the object it has sent;
+/// Where [`LfsRemote::upload_file`](super::LfsRemote::upload_file) reports how many bytes of the object it has sent;
 /// each attempt gets its own and counts from 0.
 ///
 /// Reports reach `on_progress` only when the upload future yields, so an upload that sends without
