@@ -438,10 +438,18 @@ struct CapturedRequest {
 
 impl CapturedRequest {
 	fn header(&self, name: &str) -> Option<&str> {
-		self.head.iter().skip(1).find_map(|line| {
-			let (key, value) = line.split_once(':')?;
-			key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
-		})
+		self.headers(name).into_iter().next()
+	}
+
+	fn headers(&self, name: &str) -> Vec<&str> {
+		self.head
+			.iter()
+			.skip(1)
+			.filter_map(|line| {
+				let (key, value) = line.split_once(':')?;
+				key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+			})
+			.collect()
 	}
 }
 
@@ -761,6 +769,67 @@ async fn reqwest_upload_streams_empty_file(_sandbox: TempDir, #[with(&_sandbox)]
 
 	let events = events.lock().unwrap();
 	assert_last_is_final(&events, 1, 0);
+
+	Ok(())
+}
+
+#[rstest]
+#[case::lowercase("content-length", "user-agent")]
+#[case::titlecase("Content-Length", "User-Agent")]
+#[tokio::test]
+async fn reqwest_upload_does_not_duplicate_action_content_length_or_user_agent(
+	#[case] cl_header: &str,
+	#[case] ua_header: &str,
+	_sandbox: TempDir,
+	#[with(&_sandbox)] repo: git2::Repository,
+) -> anyhow::Result<()> {
+	let size = 4096;
+	let object = content(size, 31);
+	let pointer = store(&repo, &object);
+
+	let listener = TcpListener::bind("127.0.0.1:0")?;
+	let base = format!("http://{}", listener.local_addr()?);
+	let mut action_headers = serde_json::Map::new();
+	action_headers.insert(cl_header.to_string(), serde_json::Value::String(size.to_string()));
+	action_headers.insert(ua_header.to_string(), serde_json::Value::String("custom-lfs-agent/1.0".to_string()));
+
+	let batch = serde_json::json!({
+		"objects": [{
+			"oid": pointer.hex(),
+			"size": size,
+			"actions": {
+				"upload": {
+					"href": format!("{base}/upload/{}", pointer.hex()),
+					"header": action_headers
+				}
+			}
+		}]
+	});
+
+	let responses = vec![
+		response("200 OK", &format!("Content-Type: {MEDIA_TYPE}\r\n"), &batch.to_string()),
+		response("200 OK", "", ""),
+	];
+	let requests = serve(listener, responses);
+
+	let client = ReqwestLfsClient::new(Url::parse(&format!("{base}/repo.git/info/lfs"))?, None);
+	let events = Arc::new(Mutex::new(vec![]));
+	push(&repo, client, &[pointer], events, 1).await?;
+
+	let _batch = requests.recv_timeout(PUSH_TIMEOUT)?;
+	let upload = requests.recv_timeout(PUSH_TIMEOUT)?;
+	assert_eq!(upload.head[0], format!("PUT /upload/{} HTTP/1.1", pointer.hex()));
+	assert_eq!(
+		upload.headers("content-length"),
+		vec![size.to_string().as_str()],
+		"must send strictly one Content-Length header on the wire"
+	);
+	assert_eq!(
+		upload.headers("user-agent"),
+		vec!["custom-lfs-agent/1.0"],
+		"must preserve action User-Agent without appending a duplicate"
+	);
+	assert!(upload.body == object);
 
 	Ok(())
 }
