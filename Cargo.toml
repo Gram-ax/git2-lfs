@@ -21,7 +21,7 @@ reqwest = { optional = true, version = "0.12.24", features = [
 ] }
 bytes = { optional = true, version = "1" }
 
-git2 = { git = "https://github.com/gram-ax/git2-rs.git", rev = "9a0e7c8bdc6f6bef63d8aa1b13a4c37758ff6d46", default-features = false, features = [
+git2 = { git = "https://github.com/gram-ax/git2-rs.git", rev = "b32f6470856a714e88cf15625da98d593849139f", default-features = false, features = [
   "vendored-libgit2",
 ] }
 
