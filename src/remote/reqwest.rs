@@ -202,10 +202,14 @@ impl LfsRemote for ReqwestLfsClient {
 				req = req.header(key, value);
 			}
 
-			req = req.header("User-Agent", USER_AGENT);
+			if !action.header.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
+				req = req.header("User-Agent", USER_AGENT);
+			}
 			// a streamed body has no length of its own, and hyper sends a body without one chunked, which not every
 			// lfs server accepts; a `Transfer-Encoding` the server asked for in the action's headers still wins
-			req = req.header(CONTENT_LENGTH, size);
+			if !action.header.keys().any(|k| k.eq_ignore_ascii_case("content-length")) {
+				req = req.header(CONTENT_LENGTH, size);
+			}
 			Ok(req.body(body).send())
 		};
 
